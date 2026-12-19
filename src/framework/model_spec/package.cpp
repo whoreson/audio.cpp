@@ -2,6 +2,7 @@
 
 #include "engine/framework/model_spec/schema.h"
 #include "engine/framework/assets/tensor_source.h"
+#include "engine/framework/debug/trace.h"
 #include "engine/framework/io/filesystem.h"
 #include "engine/framework/io/json.h"
 
@@ -68,14 +69,62 @@ std::string gguf_file_list(const std::vector<std::filesystem::path> & files) {
     return names;
 }
 
-// Only fires for a directory holding several GGUFs and no model.gguf to pick between them
-// (e.g. both vevo2-q8_0.gguf and vevo2-f16.gguf installed side by side).
+// Only fires when a directory's GGUF files cannot be resolved to a model: either several GGUFs
+// with no model spec that can pick between them (e.g. both vevo2-q8_0.gguf and vevo2-f16.gguf
+// installed side by side), or a split GGUF package the spec cannot address.
 std::string ambiguous_directory_gguf_message(const std::filesystem::path & directory,
     const std::vector<std::filesystem::path> & files) {
     return "model directory contains " + std::to_string(files.size()) + " GGUF files: " + directory.string() +
            "; found: " + gguf_file_list(files) +
            "; pass one of them directly with --model, or keep a single GGUF in the directory";
 }
+
+// A model directory may ship its weights as several GGUF files (one per model part, e.g.
+// xtts-v2-gpt-*.gguf + xtts-v2-vocoder-*.gguf). The spec that describes the family names the
+// parts it references by file; what is left over is what $gguf stands for. Returns the single
+// unused GGUF, or nullopt when the named files do not leave exactly one candidate.
+std::optional<std::filesystem::path> resolve_split_directory_gguf_root(
+    const std::filesystem::path & directory,
+    const engine::io::json::Value & source) {
+    const auto files = assets::directory_gguf_files(directory);
+    if (files.size() < 2) {
+        return std::nullopt;
+    }
+    std::vector<std::filesystem::path> named;
+    const auto collect = [&](const engine::io::json::Value * map) {
+        if (map == nullptr || map->is_null()) {
+            return;
+        }
+        for (const auto & [_, ref] : map->as_object()) {
+            const auto & ref_text = ref.is_string() ? ref.as_string()
+                : ref.require("source").as_string();
+            const auto split = ref_text.find(':');
+            if (split == std::string::npos || split == 0) {
+                continue;
+            }
+            const auto relative = ref_text.substr(split + 1);
+            if (!relative.empty()) {
+                named.push_back(std::filesystem::weakly_canonical(directory / relative));
+            }
+        }
+    };
+    collect(source.find("files"));
+    collect(source.find("optional_files"));
+    collect(source.find("tensors"));
+    collect(source.find("optional_tensors"));
+    std::vector<std::filesystem::path> unnamed;
+    for (const auto & file : files) {
+        const auto canonical = std::filesystem::weakly_canonical(file);
+        if (std::find(named.begin(), named.end(), canonical) == named.end()) {
+            unnamed.push_back(canonical);
+        }
+    }
+    if (unnamed.size() == 1) {
+        return unnamed.front();
+    }
+    return std::nullopt;
+}
+
 
 std::string directory_gguf_hint(std::string_view family) {
     if (!active_model_path.has_value()) {
@@ -114,6 +163,17 @@ const std::optional<assets::GgufEmbeddedModelSpec> & embedded_model_spec() {
         }
     }
     return active_embedded_spec;
+}
+
+bool embedded_model_spec_has_v1_contract(
+    const assets::GgufEmbeddedModelSpec & embedded,
+    std::string_view family) {
+    if (embedded.family != family) {
+        throw std::runtime_error("GGUF embeds model spec for family '" + embedded.family + "', not '" +
+                                 std::string(family) + "'");
+    }
+    const auto root = engine::io::json::parse(embedded.json);
+    return root.find("schema_version") != nullptr;
 }
 
 bool external_spec_matches_family(const std::filesystem::path & path, std::string_view family) {
@@ -172,7 +232,7 @@ std::optional<std::filesystem::path> discover_workspace_model_spec(std::string_v
     return std::nullopt;
 }
 
-engine::io::json::Value parse_model_spec(const std::filesystem::path & spec_path) {
+engine::io::json::Value parse_model_spec(const std::filesystem::path & spec_path, bool validate) {
     engine::io::json::Value root;
     if (spec_path.parent_path() == "@gguf") {
         const auto & spec = embedded_model_spec();
@@ -189,7 +249,9 @@ engine::io::json::Value parse_model_spec(const std::filesystem::path & spec_path
     } else {
         root = engine::io::json::parse_file(spec_path);
     }
-    validate_spec(root, model_spec_description(spec_path));
+    if (validate) {
+        validate_spec(root, model_spec_description(spec_path));
+    }
     return root;
 }
 
@@ -292,6 +354,27 @@ void add_tensor_map(assets::ResourceBundle & bundle,
     }
 }
 
+// Tensor sources a package may or may not ship. The required `tensors` map is
+// checked eagerly, which is what a package wants for the weights it cannot run
+// without; a family whose variants are separate multi-gigabyte downloads needs
+// the other answer, or installing one variant means downloading all of them.
+// A model that selects a missing variant reports it itself, where it can name
+// the variant instead of a resource id.
+void add_optional_tensor_map(assets::ResourceBundle & bundle,
+    const ResourceRoots & roots,
+    const engine::io::json::Value * map_value) {
+    if (map_value == nullptr || map_value->is_null()) {
+        return;
+    }
+    for (const auto & [id, ref] : map_value->as_object()) {
+        std::string prefix;
+        const auto path = resolve_tensor_source_ref(roots, ref, prefix);
+        if (engine::io::is_existing_file(path)) {
+            bundle.add_tensor_source(id, path, std::move(prefix));
+        }
+    }
+}
+
 void add_optional_resource_map(assets::ResourceBundle & bundle, const ResourceRoots & roots,
     const engine::io::json::Value * map_value) {
     if (map_value == nullptr || map_value->is_null()) {
@@ -330,6 +413,7 @@ assets::ResourceBundle load_source(const std::filesystem::path & model_root, con
     add_resource_map(bundle, roots, source.find("files"));
     add_optional_resource_map(bundle, roots, source.find("optional_files"));
     add_tensor_map(bundle, roots, source.find("tensors"));
+    add_optional_tensor_map(bundle, roots, source.find("optional_tensors"));
     return bundle;
 }
 
@@ -338,10 +422,9 @@ std::vector<assets::ResourceFile> discover_safetensors_source_resources(const en
     const ResourceRoots & roots) {
     auto resources = resources_from_resource_map(
         roots, source.find(kind == ResourceKind::Files ? "files" : "tensors"), true);
-    if (kind == ResourceKind::Files) {
-        auto optional = resources_from_resource_map(roots, source.find("optional_files"), false);
-        resources.insert(resources.end(), optional.begin(), optional.end());
-    }
+    auto optional = resources_from_resource_map(
+        roots, source.find(kind == ResourceKind::Files ? "optional_files" : "optional_tensors"), false);
+    resources.insert(resources.end(), optional.begin(), optional.end());
     return resources;
 }
 
@@ -358,7 +441,17 @@ SelectedSource select_source(const std::filesystem::path & model_path, const std
     const auto format = require_source_format(source);
     if (format == "gguf") {
         const auto prepared = assets::prepare_model_directory(model_path);
-        auto roots = resolve_source_roots(prepared.model_root, source, prepared.standalone_gguf);
+        auto standalone = prepared.standalone_gguf;
+        if (!standalone.has_value() && engine::io::is_existing_directory(model_path)) {
+            standalone = resolve_split_directory_gguf_root(model_path, source);
+            if (!standalone.has_value()) {
+                const auto files = assets::directory_gguf_files(model_path);
+                if (files.size() > 1) {
+                    throw std::runtime_error(ambiguous_directory_gguf_message(model_path, files));
+                }
+            }
+        }
+        auto roots = resolve_source_roots(prepared.model_root, source, standalone);
         return SelectedSource{prepared.model_root, source, std::move(roots), spec_description, format};
     }
     if (format == "safetensors") {
@@ -374,19 +467,29 @@ SelectedSource require_selected_source(const std::filesystem::path & model_path,
     const auto spec_description = model_spec_description(spec_path);
     engine::io::json::Value spec;
     try {
-        spec = parse_model_spec(spec_path);
+        spec = parse_model_spec(spec_path, true);
     } catch (const std::exception & error) {
         throw std::runtime_error("failed to parse " + spec_description + ": " + error.what());
     }
     const auto & sources = spec.require("sources").as_array();
     const bool explicit_gguf_path = is_gguf_file(model_path);
-    const bool use_gguf = explicit_gguf_path || assets::find_directory_gguf(model_path).has_value();
-    if (!use_gguf) {
-        // A directory whose GGUFs cannot be narrowed down to one would otherwise fall through to
-        // the safetensors source and fail much later on a config file the GGUF package never ships.
-        if (const auto files = assets::directory_gguf_files(model_path); files.size() > 1) {
-            throw std::runtime_error(ambiguous_directory_gguf_message(model_path, files));
-        }
+    const auto directory_ggufs = assets::directory_gguf_files(model_path);
+    const bool split_gguf_directory = directory_ggufs.size() > 1;
+    const bool have_gguf_source = std::any_of(sources.begin(), sources.end(),
+        [](const engine::io::json::Value & source) {
+            try {
+                return require_source_format(source) == "gguf";
+            } catch (const std::exception &) {
+                return false;
+            }
+        });
+    // A directory holding several GGUFs is a GGUF package too: the spec addresses its parts by
+    // file (or, for a prefix-mapped spec, the leftover part becomes $gguf). Only a directory the
+    // spec cannot make sense of is ambiguous.
+    const bool use_gguf = explicit_gguf_path || assets::find_directory_gguf(model_path).has_value() ||
+                          (split_gguf_directory && have_gguf_source);
+    if (split_gguf_directory && !have_gguf_source) {
+        throw std::runtime_error(ambiguous_directory_gguf_message(model_path, directory_ggufs));
     }
     for (const auto & source : sources) {
         const auto format = require_source_format(source);
@@ -422,7 +525,7 @@ ScopedSpecOverride::~ScopedSpecOverride() {
 }
 
 std::filesystem::path default_package_spec_path(std::string_view family) {
-    if (active_model_spec_override.has_value()) {
+    if (active_model_spec_override.has_value() && *active_model_spec_override != "embedded") {
         auto path = *active_model_spec_override;
         if (engine::io::is_existing_directory(path)) {
             path /= std::string(family) + ".json";
@@ -438,6 +541,10 @@ std::filesystem::path default_package_spec_path(std::string_view family) {
                                      std::string(family) + "'");
         }
         return std::filesystem::path("@gguf") / (std::string(family) + ".json");
+    }
+    if (active_model_spec_override.has_value() && *active_model_spec_override == "embedded") {
+        throw std::runtime_error("model spec override 'embedded' requires a GGUF with an embedded model spec "
+                                 "for family '" + std::string(family) + "'");
     }
     if (builtin_model_specs().find(std::string(family)) != builtin_model_specs().end()) {
         return std::filesystem::path("@builtin") / (std::string(family) + ".json");
@@ -455,7 +562,27 @@ std::filesystem::path default_package_spec_path(std::string_view family) {
 }
 
 std::filesystem::path default_contract_spec_path(std::string_view family) {
+    if (const auto path = find_contract_spec_path(family)) {
+        engine::debug::trace_log_scalar("runtime.model.contract_spec", path->string());
+        return *path;
+    }
+    throw std::runtime_error("GGUF for family '" + std::string(family) +
+                             "' embeds a legacy model spec, but no current schema-v1 model contract was found. "
+                             "Install model_specs/" + std::string(family) +
+                             ".json, enable AUDIOCPP_DEPLOYMENT_BUILD, regenerate the GGUF, "
+                             "or pass --model-spec-override.");
+}
+
+std::optional<std::filesystem::path> find_contract_spec_path(std::string_view family) {
     if (active_model_spec_override.has_value()) {
+        if (*active_model_spec_override == "embedded") {
+            const auto path = default_package_spec_path(family);
+            if (!embedded_model_spec_has_v1_contract(*embedded_model_spec(), family)) {
+                throw std::runtime_error("model spec override 'embedded' requires a schema-v1 embedded contract "
+                                         "for family '" + std::string(family) + "'");
+            }
+            return path;
+        }
         auto path = *active_model_spec_override;
         if (engine::io::is_existing_directory(path)) {
             path /= std::string(family) + ".json";
@@ -471,15 +598,25 @@ std::filesystem::path default_contract_spec_path(std::string_view family) {
     if (builtin_model_specs().find(std::string(family)) != builtin_model_specs().end()) {
         return std::filesystem::path("@builtin") / (std::string(family) + ".json");
     }
-    if (const auto & embedded = embedded_model_spec(); embedded.has_value()) {
-        if (embedded->family != family) {
-            throw std::runtime_error("GGUF embeds model spec for family '" + embedded->family + "', not '" +
-                                     std::string(family) + "'");
+    bool active_gguf_has_legacy_spec = false;
+    if (const auto gguf = active_gguf_path()) {
+        const auto & embedded = embedded_model_spec();
+        if (!embedded.has_value()) {
+            throw std::runtime_error("GGUF for family '" + std::string(family) +
+                                     "' does not embed an audio.cpp model spec: " + gguf->string() +
+                                     ". Published GGUF packages must embed a model spec; regenerate the GGUF "
+                                     "or pass --model-spec-override.");
         }
-        return std::filesystem::path("@gguf") / (std::string(family) + ".json");
+        if (embedded_model_spec_has_v1_contract(*embedded, family)) {
+            return std::filesystem::path("@gguf") / (std::string(family) + ".json");
+        }
+        active_gguf_has_legacy_spec = true;
     }
     if (const auto hint = directory_gguf_hint(family); !hint.empty()) {
         throw std::runtime_error(hint);
+    }
+    if (active_gguf_has_legacy_spec) {
+        return std::nullopt;
     }
     throw std::runtime_error("model contract spec not found for family '" + std::string(family) +
                              "' (provide --model-spec-override, install model_specs/" +
@@ -495,7 +632,12 @@ assets::ResourceBundle load_resource_bundle(
     const std::filesystem::path & spec_path) {
     auto selected = require_selected_source(model_path, spec_path);
     try {
-        return load_source(selected.model_root, selected.source, selected.roots);
+        auto bundle = load_source(selected.model_root, selected.source, selected.roots);
+        // A GGUF that embeds its sidecars gets a materialized root, so the bundle root is not
+        // always the directory the model lives in. Keep that one too: it is what an operator
+        // names an installed file by.
+        bundle.set_model_directory(resolve_model_root(model_path));
+        return bundle;
     } catch (const std::exception & error) {
         throw std::runtime_error("failed to load model resources using " + selected.spec_description +
                                  " source '" + selected.source_format + "': " + error.what());
@@ -510,7 +652,11 @@ assets::ResourceBundle load_resource_bundle_for_family(
 }
 
 engine::io::json::Value load_spec(const std::filesystem::path & spec_path) {
-    return parse_model_spec(spec_path);
+    return parse_model_spec(spec_path, true);
+}
+
+engine::io::json::Value load_contract_spec(const std::filesystem::path & spec_path) {
+    return parse_model_spec(spec_path, false);
 }
 
 std::vector<assets::ResourceFile> discover_resources(
